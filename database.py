@@ -1,6 +1,6 @@
 """Shared catalogue and its authenticated media routes.
 
-SQLite transactions serialize number allocation, versions and audit entries. Files
+Transactions serialize number allocation, versions and audit entries. Files
 are immutable once published. An interrupted transaction may leave an unreferenced
 file in uploads, but a committed record never points to a partially written file.
 """
@@ -144,13 +144,20 @@ def decode_image(value, thumbnail_only=False):
         raise RecordError(422, "图片须为内嵌的 base64 图片。")
     try:
         binary = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise RecordError(422, "图片的 base64 编码无效。") from exc
+    return decode_image_bytes(binary, match[1].lower(), thumbnail_only)
+
+
+def decode_image_bytes(binary, declared_mime, thumbnail_only=False):
+    try:
         if len(binary) > MAX_BYTES:
             raise RecordError(413, "单张图片超过 30 MiB。")
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(binary)) as probe:
                 mime = MIMES.get(probe.format)
-                if not mime or mime != match[1].lower():
+                if not mime or mime != declared_mime:
                     raise RecordError(422, "图片类型与文件内容不一致，或格式不受支持。")
                 if probe.width * probe.height > 40_000_000:
                     raise RecordError(413, "图片像素数超过 4000 万。")
@@ -178,23 +185,27 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS record_schema(version INTEGER PRIMARY KEY)",
     """CREATE TABLE IF NOT EXISTS records(
         id TEXT PRIMARY KEY, fields TEXT NOT NULL, version INTEGER NOT NULL,
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
         created_by TEXT NOT NULL, updated_by TEXT NOT NULL,
         image_hash TEXT UNIQUE, image_mime TEXT, thumb_hash TEXT, thumb_mime TEXT,
         image_kind TEXT, import_hash TEXT)""",
     "CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC, id)",
     """CREATE TABLE IF NOT EXISTS record_history(
         record_id TEXT NOT NULL, version INTEGER NOT NULL, action TEXT NOT NULL,
-        actor TEXT NOT NULL, at INTEGER NOT NULL, snapshot TEXT NOT NULL,
+        actor TEXT NOT NULL, at BIGINT NOT NULL, snapshot TEXT NOT NULL,
         PRIMARY KEY(record_id,version))""",
     """CREATE TABLE IF NOT EXISTS record_requests(
         actor TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL,
         record_id TEXT NOT NULL, created_version INTEGER NOT NULL, PRIMARY KEY(actor,key))""",
+    """CREATE TABLE IF NOT EXISTS upload_receipts(
+        actor TEXT NOT NULL, ticket_hash TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        record_id TEXT NOT NULL, created_version INTEGER NOT NULL, PRIMARY KEY(actor,ticket_hash))""",
 )
 
 
 class RecordStore:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, media_backend=None):
+        self.media_backend = media_backend
         self.directory = Path(data_dir).resolve()
         self.uploads = self.directory / "uploads"
         self.uploads.mkdir(parents=True, exist_ok=True)
@@ -202,24 +213,31 @@ class RecordStore:
         with closing(self.connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
         with self.transaction() as db:
-            db.execute(SCHEMA[0])
-            versions = [r[0] for r in db.execute("SELECT version FROM record_schema")]
-            if versions not in ([], [1], [2]):
-                raise RuntimeError(f"不支持的记录数据库版本 {versions}")
-            for statement in SCHEMA[1:]:
-                db.execute(statement)
-            if versions == [1]:
-                # Each identifier could only be created once in version 1.
-                db.execute("ALTER TABLE record_requests ADD COLUMN created_version INTEGER NOT NULL DEFAULT 1")
-                db.execute("DROP TABLE IF EXISTS record_sequences")
-                db.execute("UPDATE record_schema SET version=2 WHERE version=1")
-            elif not versions:
-                db.execute("INSERT INTO record_schema VALUES(2)")
+            self.migrate(db)
+
+    @staticmethod
+    def migrate(db):
+        db.execute(SCHEMA[0])
+        versions = [r["version"] for r in db.execute("SELECT version FROM record_schema")]
+        if versions not in ([], [1], [2]):
+            raise RuntimeError(f"不支持的记录数据库版本 {versions}")
+        for statement in SCHEMA[1:]:
+            db.execute(statement)
+        if versions == [1]:
+            # Each identifier could only be created once in version 1.
+            db.execute("ALTER TABLE record_requests ADD COLUMN created_version INTEGER NOT NULL DEFAULT 1")
+            db.execute("DROP TABLE IF EXISTS record_sequences")
+            db.execute("UPDATE record_schema SET version=2 WHERE version=1")
+        elif not versions:
+            db.execute("INSERT INTO record_schema VALUES(2)")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         return db
+
+    def reading(self):
+        return closing(self.connect())
 
     @contextmanager
     def transaction(self):
@@ -250,15 +268,29 @@ class RecordStore:
                     imageKind=row["image_kind"], imageMime=row["image_mime"], thumbMime=row["thumb_mime"])
 
     def list_records(self):
-        with closing(self.connect()) as db:
+        with self.reading() as db:
             return [self.serialize(r) for r in db.execute("SELECT * FROM records ORDER BY created_at DESC,id")]
 
+    def page(self, size, cursor=None):
+        if type(size) is not int or not 1 <= size <= 20:
+            raise RecordError(422, "每页记录数须为 1 至 20。")
+        if cursor is not None and not RECORD_ID.fullmatch(cursor):
+            raise RecordError(422, "分页编号无效。")
+        with self.reading() as db:
+            rows = db.execute("SELECT * FROM records WHERE id>? ORDER BY id LIMIT ?",
+                              (cursor or "", size + 1)).fetchall()
+        records = [self.serialize(r) for r in rows[:size]]
+        return {"records": records, "nextCursor": records[-1]["id"] if len(rows) > size else None}
+
     def get(self, identifier):
-        with closing(self.connect()) as db:
+        with self.reading() as db:
             return self.serialize(self.row(db, identifier))
 
     def publish(self, media):
         if media is None:
+            return
+        if self.media_backend is not None:
+            self.media_backend.publish(media)
             return
         destination = self.uploads / media.digest
         if destination.exists():
@@ -283,7 +315,62 @@ class RecordStore:
         db.execute("INSERT INTO record_history VALUES(?,?,?,?,?,?)",
                    (record["id"], record["version"], action, actor, at, compact(record)))
 
+    def replay(self, db, prior):
+        if db.execute("""SELECT 1 FROM record_history WHERE record_id=?
+                        AND version>? AND action='delete' LIMIT 1""",
+                      (prior["record_id"], prior["created_version"])).fetchone():
+            raise RecordError(409, "原请求创建的记录已删除，请刷新登记表。")
+        return {"record": self.serialize(self.row(db, prior["record_id"])), "skipped": True}
+
+    def stage_result(self, db, receipt):
+        actor, ticket_hash, fingerprint = receipt
+        prior = db.execute("SELECT * FROM upload_receipts WHERE actor=? AND ticket_hash=?",
+                           (actor, ticket_hash)).fetchone()
+        if prior:
+            if prior["fingerprint"] != fingerprint:
+                raise RecordError(409, "该上传凭据已用于其他登记请求。")
+            return self.replay(db, prior)
+
     def create(self, payload, actor, key=None, importing=False):
+        staged = [name for name in ("uploadId", "thumbUploadId") if name in payload]
+        if not staged:
+            return self._create(payload, actor, key, importing)
+        if (self.media_backend is None or len(staged) != 1 or payload.get("image") or payload.get("thumb")):
+            raise RecordError(422, "请选择单一、受支持的图片上传方式。")
+        stage_field = staged[0]
+        ticket = payload[stage_field]
+        if not isinstance(ticket, str) or not ticket.isascii() or not 1 <= len(ticket) <= 4096:
+            raise RecordError(422, "上传凭据格式无效。")
+        try:
+            signature = compact([payload.get("record"), stage_field, key, importing]).encode()
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise RecordError(422, "登记内容格式错误。") from exc
+        receipt = (actor, hashlib.sha256(ticket.encode()).hexdigest(), hashlib.sha256(signature).hexdigest())
+        with self.reading() as db:
+            prior = self.stage_result(db, receipt)
+        if prior:
+            self.media_backend.discard_stage(actor, ticket)
+            return prior
+        try:
+            data, mime = self.media_backend.read_stage(actor, ticket)
+        except RecordError:
+            # A concurrent copy of this request may have committed and removed the object.
+            with self.reading() as db:
+                prior = self.stage_result(db, receipt)
+            if prior:
+                return prior
+            raise
+        try:
+            images = decode_image_bytes(data, mime, thumbnail_only=stage_field == "thumbUploadId")
+            result = self._create(payload, actor, key, importing, images, receipt)
+        except RecordError as exc:
+            if 400 <= exc.status < 500:
+                self.media_backend.discard_stage(actor, ticket)
+            raise
+        self.media_backend.discard_stage(actor, ticket)
+        return result
+
+    def _create(self, payload, actor, key, importing, images=None, receipt=None):
         raw = payload.get("record")
         if importing and isinstance(raw, dict) and isinstance(raw.get("ai"), dict) and not raw.get("mode"):
             raw = {**raw, "mode": raw["ai"].get("mode") or "api"}
@@ -300,7 +387,9 @@ class RecordStore:
                 raise RecordError(422, "备份编号格式无效。")
         elif target is not None:
             raise RecordError(422, "新记录由服务器分配编号。")
-        if payload.get("image"):
+        if images is not None:
+            image, thumb = images
+        elif payload.get("image"):
             image, thumb = decode_image(payload["image"])
         else:
             image, thumb = decode_image(payload.get("thumb"), thumbnail_only=True)
@@ -326,17 +415,28 @@ class RecordStore:
             fingerprint_fields.pop("uploader")
         fingerprint = hashlib.sha256(compact([fingerprint_fields, target, created, updated, image_hash,
                                               thumb_hash, kind, importing]).encode()).hexdigest()
+        if self.media_backend is not None:
+            # Publish immutable objects before taking the shared database write lock.
+            self.publish(image)
+            self.publish(thumb)
         with self.transaction() as db:
+            if receipt:
+                prior = self.stage_result(db, receipt)
+                if prior:
+                    return prior
+
+            def finish(record, skipped):
+                if receipt:
+                    db.execute("""INSERT INTO upload_receipts(actor,ticket_hash,fingerprint,record_id,created_version)
+                               VALUES(?,?,?,?,?)""", (*receipt, record["id"], record["version"]))
+                return {"record": record, "skipped": skipped}
+
             if key:
                 prior = db.execute("SELECT * FROM record_requests WHERE actor=? AND key=?", (actor, key)).fetchone()
                 if prior:
                     if prior["fingerprint"] != fingerprint:
                         raise RecordError(409, "该重试标识已经用于不同的内容。")
-                    if db.execute("""SELECT 1 FROM record_history WHERE record_id=?
-                                      AND version>? AND action='delete' LIMIT 1""",
-                                  (prior["record_id"], prior["created_version"])).fetchone():
-                        raise RecordError(409, "原请求创建的记录已删除，请刷新登记表。")
-                    return {"record": self.serialize(self.row(db, prior["record_id"])), "skipped": True}
+                    return finish(self.replay(db, prior)["record"], True)
             if importing:
                 prior = db.execute("SELECT * FROM records WHERE id=?", (target,)).fetchone()
                 if prior:
@@ -346,7 +446,7 @@ class RecordStore:
                         and (not image or image_hash == prior["image_hash"])
                     )
                     if prior["import_hash"] == fingerprint or matches_export:
-                        return {"record": self.serialize(prior), "skipped": True}
+                        return finish(self.serialize(prior), True)
                     raise RecordError(409, f"编号 {target} 已存在且与本次导入不一致。")
             if image_hash:
                 same = db.execute("SELECT id FROM records WHERE image_hash=?", (image_hash,)).fetchone()
@@ -354,19 +454,20 @@ class RecordStore:
                     raise RecordError(409, f"这张图片已登记为 {same['id']}。")
             if not importing:
                 prefix = ETHNICITIES[fields["ethnicity"]] + "-" + CATEGORIES[fields["category"]]
-                occupied = {int(row[0].rsplit("-", 1)[1]) for row in
-                            db.execute("SELECT id FROM records WHERE id GLOB ?", (prefix + "-*",))}
+                occupied = {int(row["id"].rsplit("-", 1)[1]) for row in
+                            db.execute("SELECT id FROM records WHERE id LIKE ?", (prefix + "-%",))}
                 serial = 1
                 while serial in occupied:
                     serial += 1
                 target = f"{prefix}-{serial:03d}"
-            version = db.execute("SELECT COALESCE(MAX(version),0)+1 FROM record_history WHERE record_id=?",
-                                 (target,)).fetchone()[0]
+            version = db.execute("SELECT COALESCE(MAX(version),0)+1 AS next_version FROM record_history WHERE record_id=?",
+                                 (target,)).fetchone()["next_version"]
             now = time.time_ns() // 1_000_000
             created = now if created is None else created
             updated = created if updated is None else updated
-            self.publish(image)
-            self.publish(thumb)
+            if self.media_backend is None:
+                self.publish(image)
+                self.publish(thumb)
             db.execute("""INSERT INTO records(id, fields, version, created_at, updated_at, created_by,
                        updated_by, image_hash, image_mime, thumb_hash, thumb_mime, image_kind, import_hash)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -378,7 +479,7 @@ class RecordStore:
                            (actor, key, fingerprint, target, version))
             record = self.serialize(self.row(db, target))
             self.audit(db, record, "import" if importing else "create", actor, now)
-        return {"record": record, "skipped": False}
+            return finish(record, False)
 
     def checked(self, db, identifier, version):
         if version is None:
@@ -417,20 +518,23 @@ class RecordStore:
     def media(self, identifier, which, version=None):
         if which not in ("image", "thumb"):
             raise RecordError(404, "未知图片类型。")
-        with closing(self.connect()) as db:
+        with self.reading() as db:
             row = self.row(db, identifier) if version is None else self.checked(db, identifier, version)
             digest = row[which + "_hash"]
             if not digest:
                 raise RecordError(404, "该记录没有此图片。")
-            path = self.uploads / digest
-            if not path.is_file():
-                raise RecordError(503, "图片文件缺失，请管理员核对备份。")
-            return path, row[which + "_mime"]
+            mime = row[which + "_mime"]
+        if self.media_backend is not None:
+            return self.media_backend.signed_url(digest), mime
+        path = self.uploads / digest
+        if not path.is_file():
+            raise RecordError(503, "图片文件缺失，请管理员核对备份。")
+        return path, mime
 
 
 def records_router(store):
     from fastapi import APIRouter, Body, Request
-    from fastapi.responses import FileResponse, JSONResponse
+    from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
     from fastapi.routing import APIRoute
 
     class CatalogueRoute(APIRoute):
@@ -456,7 +560,9 @@ def records_router(store):
         return int(match[1] or match[2])
 
     @router.get("")
-    def list_records():
+    def list_records(pageSize: int | None = None, cursor: str | None = None):
+        if pageSize is not None or cursor is not None:
+            return store.page(20 if pageSize is None else pageSize, cursor)
         return {"records": store.list_records()}
 
     @router.post("")
@@ -486,6 +592,9 @@ def records_router(store):
     @router.get("/{identifier}/{which}")
     def media(identifier: str, which: str, version: int | None = None):
         path, mime = store.media(identifier, which, version)
+        if isinstance(path, str):
+            return RedirectResponse(path, status_code=307, headers={"Cache-Control": "private, no-store",
+                                                                     "Referrer-Policy": "no-referrer"})
         return FileResponse(path, media_type=mime, headers={"Cache-Control": "private, no-store",
                                                             "X-Content-Type-Options": "nosniff"})
 

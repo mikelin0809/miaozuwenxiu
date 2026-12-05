@@ -712,6 +712,8 @@ const REVIEW_STATUS = ['待复核','已复核','需补充'];
 const FAIL_REASONS = ['民族误判', '类别误判', '名称不符', '未能识别', '图片质量', '其他'];
 
 const DEFAULT_SETTINGS = { threshold: 30, maxSide: 1280, trialNote: '' };
+// Leave room below the cloud function's 4.5 MB request limit.
+const CLOUD_INLINE_BYTES = 3750000;
 const IMAGE_EXTENSIONS = {
   'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
   'image/bmp': 'bmp', 'image/tiff': 'tif', 'image/avif': 'avif'
@@ -734,7 +736,7 @@ const state = {
 /** 团队共享库状态（页面由团队服务器提供时自动启用） */
 const team = {
   enabled: location.protocol !== 'file:' && new URL(location.href).searchParams.get('local') !== '1',
-  user: null, vision: {}, mode: 'api', revision: 0,
+  user: null, vision: {}, mode: 'api', uploadMode: null, revision: 0,
   online: false,
   syncing: false,
   lastSync: 0
@@ -868,7 +870,12 @@ async function prepareImage(file) {
   const bmp = await decodeImage(file);
   if (bmp.width * bmp.height > 40000000) { if (bmp.close) bmp.close(); throw new Error('图片超过 4000 万像素'); }
   const maxSide = state.settings.maxSide || 1280;
-  const full = await drawToBlob(bmp, maxSide, 0.86);
+  let full = await drawToBlob(bmp, maxSide, 0.86);
+  const {originalWidth, originalHeight} = full;
+  while (team.uploadMode === 'supabase' && inlineMediaLength(full.blob) + 32 > CLOUD_INLINE_BYTES) {
+    const side = Math.floor(Math.max(full.width, full.height) * 0.75);
+    full = await drawToBlob(await decodeImage(full.blob), side, 0.82);
+  }
   // 缩略图
   const bmp2 = await decodeImage(full.blob);
   const thumb = await drawToBlob(bmp2, 320, 0.78);
@@ -878,8 +885,8 @@ async function prepareImage(file) {
     thumb: thumb.blob,
     width: full.width,
     height: full.height,
-    originalWidth: full.originalWidth,
-    originalHeight: full.originalHeight
+    originalWidth,
+    originalHeight
   };
 }
 
@@ -1133,13 +1140,71 @@ async function loadCurrentRecords() {
   state.records=list; team.revision++; team.lastSync=Date.now(); team.online=true;
   renderLibrary(); updateTabCount(); renderTeamBadge(); updateStorageInfo();
 }
-async function apiList() { return (await apiRequest('/api/records')).records; }
+async function apiList() {
+  if (team.uploadMode !== 'supabase') return (await apiRequest('/api/records')).records;
+  const records = new Map();
+  const seen = new Set();
+  let cursor = null;
+  do {
+    const suffix = cursor ? '&cursor=' + encodeURIComponent(cursor) : '';
+    const page = await apiRequest('/api/records?pageSize=20' + suffix);
+    for (const record of page.records) records.set(record.id, record);
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error('登记表分页读取失败，请刷新重试。');
+    seen.add(cursor);
+  } while (cursor);
+  return [...records.values()].sort((a,b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+}
+function inlineMediaLength(media) {
+  if (media instanceof Blob) return ('data:' + media.type + ';base64,').length + 4 * Math.ceil(media.size / 3);
+  return media ? media.length : 0;
+}
+async function stagedMedia(media) {
+  let blob = media;
+  if (!(blob instanceof Blob)) {
+    const comma = media.indexOf(',');
+    const header = /^data:(image\/[a-z0-9.+-]+);base64$/i.exec(media.slice(0, comma));
+    if (!header || !Object.hasOwn(IMAGE_EXTENSIONS, header[1].toLowerCase())) throw new Error('备份图片格式不支持。');
+    if (media.length - comma - 1 > 4 * Math.ceil(30 * 1024 * 1024 / 3)) throw new Error('单张图片超过 30 MiB。');
+    const binary = atob(media.slice(comma + 1));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+    blob = new Blob([bytes], {type:header[1].toLowerCase()});
+  }
+  const {uploadUrl, uploadId} = await apiRequest('/api/uploads/stage', {
+    method:'POST', body:JSON.stringify({mime:blob.type, size:blob.size})
+  });
+  if (!uploadId || new URL(uploadUrl).protocol !== 'https:') throw new Error('未取得有效的图片上传地址。');
+  const response = await fetch(uploadUrl, {
+    method:'PUT', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer',
+    headers:{'Content-Type':blob.type}, body:blob
+  });
+  if (!response.ok) throw new Error('图片上传失败（' + response.status + '），请重试。');
+  return uploadId;
+}
+async function recordBody(record, image, thumb) {
+  if (team.uploadMode === 'supabase') {
+    const baseSize = new Blob([JSON.stringify({record, image:null, thumb:null})]).size;
+    if (baseSize > CLOUD_INLINE_BYTES) throw new Error('登记信息过大，请缩短文字后再试。');
+    if (baseSize + inlineMediaLength(image) + inlineMediaLength(thumb) > CLOUD_INLINE_BYTES) {
+      // The server derives the thumbnail whenever an original is supplied.
+      const field = image ? 'uploadId' : 'thumbUploadId';
+      return JSON.stringify({record, [field]:await stagedMedia(image || thumb)});
+    }
+  }
+  if (image instanceof Blob) image = await blobToDataURL(image);
+  if (thumb instanceof Blob) thumb = await blobToDataURL(thumb);
+  return JSON.stringify({record, image, thumb});
+}
 async function apiCreate(record, image, thumb, requestId) {
   const result = await apiRequest('/api/records', {
     method:'POST', headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
-    body:JSON.stringify({record, image, thumb})
+    body:await recordBody(record, image, thumb)
   });
   return result.record;
+}
+async function apiImport(record, image, thumb) {
+  return apiRequest('/api/records/import', {method:'POST', body:await recordBody(record, image, thumb)});
 }
 function versionHeaders(record) {
   return {'Content-Type':'application/json','If-Match':'"' + record.version + '"'};
@@ -1160,7 +1225,9 @@ function assetUrl(r, kind) {
   return Number.isSafeInteger(r.version) ? path + '?version=' + r.version : path;
 }
 async function fetchAsset(url, mime, bytes) {
-  const response = await fetch(url, {credentials:'same-origin', cache:'no-store', redirect:'error'});
+  const response = await fetch(url, {
+    credentials:'same-origin', cache:'no-store', redirect:team.uploadMode === 'supabase' ? 'follow' : 'error'
+  });
   if (!response.ok) throw new Error('读取图片失败（' + response.status + '），请检查登录状态后重试。');
   const blob = await response.blob();
   if (!Object.hasOwn(IMAGE_EXTENSIONS, blob.type) || !blob.size || (mime && blob.type !== mime) ||
@@ -1581,6 +1648,7 @@ async function enterTeam(session) {
   draftOwner = session.user.username;
   team.user = session.user;
   team.vision = session.vision || {};
+  team.uploadMode = session.uploadMode || null;
   team.mode = 'api';
   state.records = await apiList();
   team.online = true;
@@ -2351,9 +2419,7 @@ async function saveItem(item) {
 
   let savedId;
   try {
-    const image = await blobToDataURL(item.img.original);
-    const thumb = await blobToDataURL(item.img.thumb);
-    const saved = await apiCreate(fields, image, thumb, item.requestId);
+    const saved = await apiCreate(fields, item.img.original, item.img.thumb, item.requestId);
     savedId = saved.id;
     team.revision++;
     state.records = [saved, ...state.records.filter(r => r.id !== saved.id)];
@@ -2717,7 +2783,7 @@ function triggerImport() {
               const thumb = row.thumb || null;
               if ([image,thumb].some(v => v && (typeof v !== 'string' || !/^data:image\/(?:jpeg|png|webp|gif|bmp|tiff|avif);base64,/i.test(v)))) throw new Error('图片未内嵌或格式不支持');
               record.imageKind = image ? (record.imageKind || 'legacy-preview') : (thumb ? 'thumbnail-only' : null);
-              const result = await apiRequest('/api/records/import', {method:'POST',body:JSON.stringify({record,image,thumb})});
+              const result = await apiImport(record, image, thumb);
               if (result.skipped) skipped++; else added++;
             } catch (err) { failed++; errors.push(String(row?.id || '无编号') + '：' + err.message); }
             output.textContent = '新增 ' + added + ' · 重复 ' + skipped + ' · 失败 ' + failed;

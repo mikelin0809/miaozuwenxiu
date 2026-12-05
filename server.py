@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from accounts import Accounts, SESSION_SECONDS
-from database import RecordStore, records_router
+from database import RecordError, RecordStore, records_router
 from settings import ROOT, data_dir, public_access_enabled
 from vision import VisionError, VisionService
 
@@ -43,6 +43,12 @@ class VisionInput(BaseModel):
     image: str = Field(min_length=1, max_length=7 * MIB)
 
 
+class StageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mime: str = Field(max_length=64)
+    size: int = Field(strict=True, gt=0, le=30 * MIB)
+
+
 class LoginWindow:
     """短时窗口，限制同一地址和整个进程并行发起的口令校验。"""
     def __init__(self):
@@ -63,25 +69,47 @@ class LoginWindow:
 def create_app(folder=None, vision_env=None, public_access=None):
     if public_access is None:
         public_access = public_access_enabled()
-    folder = data_dir() if folder is None else folder
-    records = RecordStore(folder)
-    accounts = Accounts(folder / "workbench.sqlite3")
+    cloud = folder is None and (os.getenv("VERCEL") == "1" or os.getenv("PATTERN_BACKEND") == "supabase")
+    media = None
+    storage_origin = ""
+    if cloud:
+        from cloud_media import SupabaseMedia
+        from pg_backend import cloud_stores
+
+        storage_origin = os.getenv("SUPABASE_URL", "").rstrip("/")
+        key = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        dsn = os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL")
+        if not all((storage_origin, key, dsn)):
+            raise RuntimeError("请在部署环境中配置 SUPABASE_URL、SUPABASE_SECRET_KEY 和 POSTGRES_URL。")
+        media = SupabaseMedia(storage_origin, key, os.getenv("PATTERN_BUCKET", "pattern-media"))
+        records, accounts = cloud_stores(dsn, media)
+    else:
+        folder = data_dir() if folder is None else folder
+        records = RecordStore(folder)
+        accounts = Accounts(folder / "workbench.sqlite3")
     model = VisionService(vision_env)
     logins = LoginWindow()
     upload_slots = BoundedSemaphore(2)
     login_slots = BoundedSemaphore(3)
-    secure_cookie = os.getenv("PATTERN_SECURE_COOKIE", "0").lower() in {"1", "true", "yes"}
+    secure_cookie = cloud or os.getenv("PATTERN_SECURE_COOKIE", "0").lower() in {"1", "true", "yes"}
     html = (ROOT / "index.html").read_text(encoding="utf-8-sig")
     scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S | re.I)
     hashes = ["'sha256-" + base64.b64encode(hashlib.sha256(s.encode()).digest()).decode() + "'"
               for s in scripts]
     csp = ("default-src 'none'; script-src " + " ".join(hashes) +
-           "; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob: data:; "
+           f"; style-src 'unsafe-inline'; img-src 'self' data: blob: {storage_origin}; "
+           f"connect-src 'self' blob: data: {storage_origin}; "
            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     def with_permissions(user):
         return {**user, "canDelete": public_access or user["role"] == "admin"}
+
+    def session_data(user):
+        result = {"user": user, "vision": model.status()}
+        if cloud:
+            result["uploadMode"] = "supabase"
+        return result
 
     @app.middleware("http")
     async def security(request: Request, call_next):
@@ -137,6 +165,10 @@ def create_app(folder=None, vision_env=None, public_access=None):
     async def invalid(request, error):
         return problem(422, "请求字段缺失、类型错误或超出长度限制。")
 
+    @app.exception_handler(RecordError)
+    async def storage_error(request, error):
+        return problem(error.status, str(error))
+
     @app.exception_handler(HTTPException)
     async def http_error(request, error):
         detail = error.detail
@@ -153,6 +185,9 @@ def create_app(folder=None, vision_env=None, public_access=None):
 
     @app.get("/api/health")
     def health():
+        if cloud:
+            records.check_ready()
+            media.provision_bucket()
         return {"app": "pattern-tool", "status": "ok"}
 
     @app.post("/api/login")
@@ -163,14 +198,21 @@ def create_app(folder=None, vision_env=None, public_access=None):
         token = accounts.login(credentials.username, credentials.password)
         if not token:
             return problem(401, "用户名或密码错误。")
-        response = JSONResponse({"user": with_permissions(accounts.user(token)), "vision": model.status()})
+        response = JSONResponse(session_data(with_permissions(accounts.user(token))))
         response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True,
                             samesite="strict", secure=secure_cookie)
         return response
 
     @app.get("/api/session")
     def session(request: Request):
-        return {"user": request.state.user, "vision": model.status()}
+        if cloud:
+            media.provision_bucket()
+        return session_data(request.state.user)
+
+    if cloud:
+        @app.post("/api/uploads/stage")
+        def stage_upload(body: StageInput, request: Request):
+            return media.begin_stage(request.state.user["username"], body.mime, body.size)
 
     @app.post("/api/logout")
     def logout(request: Request):
@@ -192,6 +234,8 @@ def create_app(folder=None, vision_env=None, public_access=None):
         if not raw or len(raw) > 5 * MIB:
             return problem(413, "识别预览图需小于等于 5 MiB。")
         try:
+            if cloud and model.status()["configured"] and not records.admit_vision(request.state.user["username"]):
+                return problem(429, "识别请求已达本时段限额，请稍后再试。")
             ai = model.recognize(raw, header[5:-7], request.state.user["username"])
         except VisionError as exc:
             return problem(exc.status, str(exc))

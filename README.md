@@ -73,6 +73,24 @@ PATTERN_VISION_API_KEY=
 
 备份目标和恢复目标都须是尚不存在的新目录。备份先获取 SQLite 一致性快照，再复制不可变图片并生成 SHA-256 清单。删除登记不会立即清除磁盘中的图片，因此备份期间可以继续登记。备份含账户摘要及可能的私人原图，应保存在受控磁盘。恢复会校验数据库及图片并注销旧会话。恢复后停止服务，把 `.env` 的 `PATTERN_DATA_DIR` 指向恢复目录，再启动并登录抽查。原目录可保留用于回退。单独保管服务器 `.env`；整库备份不含 API Key。运行中不要逐个复制 SQLite 的主文件和 WAL 充当快照。
 
+## Vercel 与 Supabase 部署
+
+在 Vercel 导入 Git 项目并选择 FastAPI。仓库根目录的 `app.py` 是入口，Python 版本为 3.13。Vercel 与 Supabase 可选择新加坡区域；实际访问速度应使用团队所在地区的手机网络测试。
+
+在 Vercel 的 Supabase 集成中关联已有的免费项目。为部署环境设置以下服务端变量，更新后重新部署。
+
+| 变量 | 用途 |
+| --- | --- |
+| `POSTGRES_URL` | 项目的 PostgreSQL 事务连接池 URI，启用 TLS（`sslmode=require`） |
+| `SUPABASE_URL` | Supabase 项目的 HTTPS 地址 |
+| `SUPABASE_SECRET_KEY` 或 `SUPABASE_SERVICE_ROLE_KEY` | 服务端访问私有图片存储的密钥 |
+| `PATTERN_PUBLIC_ACCESS` | 公开工作台填 `1`，访客可以查看、上传、修改、删除和调用模型 |
+| `PATTERN_VISION_PROVIDER`、`PATTERN_VISION_MODEL`、`PATTERN_VISION_API_KEY` | 百炼使用 `dashscope`、已开通的视觉模型 ID 和服务端密钥 |
+
+首次访问 `/api/health` 时，服务会检查 PostgreSQL 中的 `pattern_workbench` schema 并创建或核对私有图片桶 `pattern-media`。数据库连接启用事务锁来分配编号和检查记录版本。大图通过有时效的签名地址直传，后端校验原图后入库。Vercel 免费托管和百炼模型分别计量。
+
+上线时先用两个浏览器会话在预览站点验证入库和读取，再重新部署检查原图。接着在 Vercel 项目的 Domains 中添加域名，并把 Vercel 实际显示的 DNS 记录填入 DNSPod。新云库起初为空；本地备份含有私人图片时请在核实公开授权后迁移。生产与预览环境若使用同一组凭据，两者读写同一份数据。
+
 ## 云服务器部署示例
 
 部署目标为一台有持久化磁盘的 Linux 主机，Python 3.13、systemd 和 Caddy。以下是供团队将来部署的步骤，本次验收在本机完成。
