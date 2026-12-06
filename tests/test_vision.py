@@ -152,6 +152,21 @@ class VisionTests(unittest.TestCase):
         response.read.return_value = json.dumps(envelope).encode()
         self.assertIsNone(self.recognize()["webSearchCount"])
 
+    def test_deepseek_flash_alias_preserves_classification_without_paid_search(self):
+        for setting, enabled in [("0", False), ("1", True)]:
+            with self.subTest(setting=setting):
+                self.service = VisionService(dict(self.env, PATTERN_VISION_PROVIDER="dashscope",
+                                                  PATTERN_VISION_MODEL="deepseek-v4.1-flash",
+                                                  PATTERN_VISION_WEB_SEARCH=setting))
+                self.set_response({"ethnicity": "待确认", "category": "动物"})
+                result = self.recognize()
+                self.assertEqual(result["category"], "动物")
+                payload = json.loads(self.connection.request.call_args.kwargs["body"])
+                self.assertEqual(payload["model"], "deepseek-v4.1-flash")
+                self.assertEqual(payload["response_format"]["type"], "json_schema")
+                self.assertEqual(bool(payload.get("enable_search")), enabled)
+                self.assertEqual(self.service.status()["webSearch"], enabled)
+
     def test_ollama_only_contacts_loopback_and_has_no_authorization_header(self):
         service = VisionService({"PATTERN_VISION_PROVIDER": "ollama",
                                  "PATTERN_VISION_MODEL": "fixture-model"})

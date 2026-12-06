@@ -46,13 +46,14 @@ ipconfig
 
 ```dotenv
 PATTERN_VISION_PROVIDER=dashscope
-PATTERN_VISION_MODEL=deepseek-v4.1-flash-1017
+PATTERN_VISION_MODEL=deepseek-v4.1-flash
+PATTERN_VISION_WEB_SEARCH=0
 PATTERN_VISION_API_KEY=
 ```
 
 可选供应商为 `openai`、`zhipu`、`dashscope`、`siliconflow`、`volc`、`ollama`。模型名请以账户实际开通的视觉模型标识为准。火山方舟需要填写可用模型或接入点标识。Ollama 需要主机上已有服务和视觉模型，填其本地模型名，密钥可留空，地址固定在 127.0.0.1:11434。云端服务地址固定在 `vision.py` 白名单，网页无法指定目的地址。云端可能按用量收费，启用前核对账户额度、数据使用约定及图片授权。模型只收到去除元数据的识别预览。服务器采用单进程限额，每个账户每分钟 20 次、所有账户每小时合计 120 次，最多同时运行 2 次。支持图片输入的请求结构见[官方图像输入文档](https://developers.openai.com/api/docs/guides/images-vision)。
 
-当前百炼 DeepSeek 只接收图片和「判断这是哪个民族的纹绣」，每次识图均请求联网搜索。页面根据模型回答自动选中民族和类别，可在入库前修改。本项目将模型识别的“土族”归入“土家”登记组，编号使用 TJ。导出表的“AI民族”保留“土族”，“民族”记录登记组。识别详情显示百炼返回的搜索计数，该数字不代表网页数或最终账单。搜索和模型可能分别计费。
+当前百炼 DeepSeek 接收图片和「判断这是哪个民族的纹绣」。以上配置关闭单独计费的联网搜索。需要联网时，将 `PATTERN_VISION_WEB_SEARCH` 设为 `1` 并重启或重新部署。仅使用免费推理额度时，还需在百炼控制台为所选模型开启“免费额度用完即停”。页面根据模型回答自动选中民族和类别，可在入库前修改。本项目将模型识别的“土族”归入“土家”登记组，编号使用 TJ。导出表的“AI民族”保留“土族”，“民族”记录登记组。
 
 ## 数据迁移
 
