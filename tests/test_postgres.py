@@ -90,7 +90,7 @@ class CloudContractTests(unittest.TestCase):
     def test_pooler_url_keeps_libpq_options_and_encoded_credentials(self):
         from pg_backend import native_dsn
 
-        dsn = "postgresql://member:p%40ss@db.invalid:6543/app?pgbouncer=true&sslmode=require&connection_limit=1"
+        dsn = "postgresql://member:p%40ss@db.invalid:6543/app?supa=base-pooler.x&pgbouncer=true&sslmode=require&connection_limit=1"
         self.assertEqual(native_dsn(dsn), "postgresql://member:p%40ss@db.invalid:6543/app?sslmode=require")
         self.assertEqual(native_dsn("host=localhost dbname=test"), "host=localhost dbname=test")
 

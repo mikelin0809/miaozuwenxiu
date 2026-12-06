@@ -20,7 +20,7 @@ def native_dsn(dsn):
         return dsn
     uri = urlsplit(dsn)
     query = "&".join(part for part in uri.query.split("&")
-                     if unquote(part.partition("=")[0]) not in {"pgbouncer", "connection_limit"})
+                     if unquote(part.partition("=")[0]) not in {"pgbouncer", "connection_limit", "supa"})
     return urlunsplit(uri._replace(query=query))
 
 
