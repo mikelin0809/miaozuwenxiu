@@ -8,6 +8,7 @@ from collections import deque
 import http.client
 import io
 import json
+import logging
 import os
 import re
 import threading
@@ -275,9 +276,11 @@ class VisionService:
         else:
             headers["Authorization"] = "Bearer " + self._key
             connection = http.client.HTTPSConnection(url.netloc, timeout=75)
+        stage = "send_request"
         try:
             connection.request("POST", url.path + "/chat/completions",
                                body=json.dumps(payload, ensure_ascii=False).encode(), headers=headers)
+            stage = "response_headers"
             response = connection.getresponse()
             if response.status == 429:
                 raise VisionError(429, "provider_rate_limit", "模型服务限流或额度不足，请稍后重试并核对额度。")
@@ -287,13 +290,17 @@ class VisionService:
                 raise VisionError(502, "provider_model", "模型服务拒绝请求，请管理员核对模型名称及图像输入支持。")
             if response.status != 200:
                 raise VisionError(502, "provider_error", "模型服务未能处理请求，请稍后重试。")
+            stage = "response_body"
             body = response.read(MAX_RESPONSE + 1)
             if len(body) > MAX_RESPONSE:
                 raise VisionError(502, "invalid_model_response", "模型返回内容超过大小限制。")
             return _parse_response(body, self.model, self.provider)
         except TimeoutError:
             raise VisionError(504, "provider_timeout", "等待模型服务超时，请稍后重试。") from None
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
+            logging.getLogger(__name__).warning(
+                "Vision transport failed: provider=%s stage=%s error=%s errno=%s",
+                self.provider, stage, type(exc).__name__, getattr(exc, "errno", None))
             raise VisionError(502, "provider_unreachable", "服务器无法连接模型服务，请核对网络或本地模型进程。") from None
         finally:
             connection.close()
