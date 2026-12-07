@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import threading
 import time
 from urllib.parse import urlsplit
@@ -209,6 +210,24 @@ def _parse_response(body, requested_model, provider):
         raise VisionError(502, "invalid_model_response", "模型未返回完整、有效的识别字段，请重试或人工录入。") from None
 
 
+def _connect_bailian(primary_host):
+    # Switch Beijing gateways only during connection setup, before sending a billable request.
+    started = time.monotonic()
+    backup_host = "trial.cn-beijing.maas.aliyuncs.com"
+    for host in (primary_host, backup_host):
+        connection = http.client.HTTPSConnection(host, timeout=3)
+        try:
+            connection.connect()
+            connection.sock.settimeout(max(1, 75 - (time.monotonic() - started)))
+            return connection
+        except OSError as exc:
+            connection.close()
+            logging.getLogger(__name__).warning("Bailian connect failed: host=%s error=%s errno=%s",
+                                                host, type(exc).__name__, exc.errno)
+            if host == backup_host or isinstance(exc, ssl.SSLError):
+                raise
+
+
 class VisionService:
     def __init__(self, environ=None):
         env = os.environ if environ is None else environ
@@ -271,13 +290,18 @@ class VisionService:
             payload["response_format"] = {"type": "json_object"}
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         url = urlsplit(self.base)
-        if self.provider == "ollama":
-            connection = http.client.HTTPConnection(url.netloc, timeout=75)
-        else:
-            headers["Authorization"] = "Bearer " + self._key
-            connection = http.client.HTTPSConnection(url.netloc, timeout=75)
-        stage = "send_request"
+        connection = None
+        stage = "connect"
         try:
+            if self.provider == "ollama":
+                connection = http.client.HTTPConnection(url.netloc, timeout=75)
+            else:
+                headers["Authorization"] = "Bearer " + self._key
+                if self.provider == "dashscope":
+                    connection = _connect_bailian(url.netloc)
+                else:
+                    connection = http.client.HTTPSConnection(url.netloc, timeout=75)
+            stage = "send_request"
             connection.request("POST", url.path + "/chat/completions",
                                body=json.dumps(payload, ensure_ascii=False).encode(), headers=headers)
             stage = "response_headers"
@@ -301,9 +325,10 @@ class VisionService:
             logging.getLogger(__name__).warning(
                 "Vision transport failed: provider=%s stage=%s error=%s errno=%s",
                 self.provider, stage, type(exc).__name__, getattr(exc, "errno", None))
-            raise VisionError(502, "provider_unreachable", "服务器无法连接模型服务，请核对网络或本地模型进程。") from None
+            raise VisionError(502, "provider_unreachable", "工作台连接模型服务失败。图片仍在待处理列表，可点「重新识别」。") from None
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
 
     def recognize(self, image_bytes, mime_type, actor):
         if not self.status()["configured"]:

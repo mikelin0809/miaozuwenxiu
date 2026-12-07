@@ -5,7 +5,7 @@ import io
 import json
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -51,6 +51,26 @@ class VisionTests(unittest.TestCase):
 
     def recognize(self):
         return self.service.recognize(self.image, "image/png", "user-1")
+
+    def test_bailian_fails_over_before_sending_the_image(self):
+        self.service = VisionService(dict(self.env, PATTERN_VISION_PROVIDER="dashscope"))
+        primary = Mock()
+        primary.connect.side_effect = OSError(99, "Cannot assign requested address")
+        self.remote.side_effect = [primary, self.connection]
+        self.recognize()
+        self.assertEqual([call.args[0] for call in self.remote.call_args_list],
+                         ["dashscope.aliyuncs.com", "trial.cn-beijing.maas.aliyuncs.com"])
+        primary.request.assert_not_called()
+        primary.close.assert_called_once()
+        self.connection.request.assert_called_once()
+
+    def test_bailian_does_not_resubmit_after_a_partial_send(self):
+        self.service = VisionService(dict(self.env, PATTERN_VISION_PROVIDER="dashscope"))
+        self.connection.request.side_effect = ConnectionResetError()
+        with self.assertRaises(VisionError):
+            self.recognize()
+        self.remote.assert_called_once()
+        self.connection.request.assert_called_once()
 
     def test_submits_server_selected_model_and_decodable_image(self):
         result = self.recognize()
